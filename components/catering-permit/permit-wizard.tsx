@@ -9,14 +9,33 @@ import { Label } from "@/components/ui/label";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Textarea } from "@/components/ui/textarea";
 import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
+import {
   DEFAULT_PERMIT_DATA,
-  mergePermitData,
   PERMIT_LANGUAGES,
+  extractPermitUpdatesFromMessages,
+  permitLanguageSchema,
+  sanitizePermitMessages,
   type CateringPermitData,
+  type PermitChatMessage,
   type PermitLanguageCode,
-  type UpdatePermitData,
+  type PermitSession,
 } from "@/lib/catering-permit";
-import { notifyPermitSession } from "@/app/actions/permit";
+import {
+  notifyPermitSession,
+  savePermitProgress,
+  startPermitSession,
+  type ResumablePermitSession,
+} from "@/app/actions/permit";
 import { cn } from "@/lib/utils";
 import {
   Mic,
@@ -28,25 +47,41 @@ import {
   RefreshCw,
   Trash2,
   ChevronDown,
+  Save,
+  Copy,
+  Check,
+  Info,
 } from "lucide-react";
 
 // ─── constants ──────────────────────────────────────────────────────────────
-const FORM_DATA_KEY = "permit-wizard-form-v1";
+const LEGACY_FORM_DATA_KEY = "permit-wizard-form-v1";
 const SESSION_DATA_KEY = "permit-wizard-session-v1";
 const MESSAGES_DATA_KEY = "permit-wizard-messages-v1";
+const LANGUAGE_KEY = "permit-wizard-language-v1";
+const DOWNLOAD_NOTIFIED_KEY = "permit-wizard-download-notified-v1";
 const STREAM_TIMEOUT_MS = 60_000;
-
-type SessionData = {
-  sessionId: string;
-  businessName: string;
-  ownerName: string;
-  email: string;
-  phone: string;
-  consent: boolean;
-};
 
 const UI_TRANSLATIONS = {
   en: {
+    saveBtn: "Save progress & get link",
+    saving: "Saving…",
+    starting: "Starting…",
+    autoSaveNote: "Your chat saves automatically on this device after every message.",
+    savedTitle: "Progress saved",
+    savedBody: "Open this link on any device to continue where you left off:",
+    savedEmailed: "We also emailed this link to {email}.",
+    emailNotSent: "We couldn't send the email, so copy the link above and keep it somewhere safe.",
+    copyLink: "Copy link",
+    copied: "Copied!",
+    startOverTitle: "Start over?",
+    startOverBody: "This deletes your chat and answers from this device. If you saved a link, it will still open your saved copy.",
+    startOverConfirm: "Yes, start over",
+    cancel: "Cancel",
+    resumeNotFound: "We couldn't find that saved application. Check the link in your email, or start a new one below.",
+    resumedNotice: "Welcome back! Your saved application has been restored.",
+    localOnly: "We couldn't reach our server, so your progress is saved on this device only. Use “Save progress” later to get a link.",
+    unsupportedText: "Some text couldn't be printed on the PDF because it uses characters the form can't display. Ask the assistant to rewrite it in English:",
+    tryAgain: "Try again",
     title: "Santa Clara County Catering Permit Assistant",
     subtitle: "We'll fill out your application step by step. Speak or type in your language.",
     pricingTrial: "The service fee will be $100, but is currently in free trial.",
@@ -81,6 +116,25 @@ const UI_TRANSLATIONS = {
     intakeStartChat: "Start Chat"
   },
   es: {
+    saveBtn: "Guardar progreso y obtener enlace",
+    saving: "Guardando…",
+    starting: "Iniciando…",
+    autoSaveNote: "Su chat se guarda automáticamente en este dispositivo después de cada mensaje.",
+    savedTitle: "Progreso guardado",
+    savedBody: "Abra este enlace en cualquier dispositivo para continuar donde lo dejó:",
+    savedEmailed: "También enviamos este enlace a {email}.",
+    emailNotSent: "No pudimos enviar el correo; copie el enlace de arriba y guárdelo en un lugar seguro.",
+    copyLink: "Copiar enlace",
+    copied: "¡Copiado!",
+    startOverTitle: "¿Empezar de nuevo?",
+    startOverBody: "Esto borra su chat y sus respuestas de este dispositivo. Si guardó un enlace, este seguirá abriendo su copia guardada.",
+    startOverConfirm: "Sí, empezar de nuevo",
+    cancel: "Cancelar",
+    resumeNotFound: "No encontramos esa solicitud guardada. Revise el enlace en su correo o empiece una nueva abajo.",
+    resumedNotice: "¡Bienvenido de nuevo! Restauramos su solicitud guardada.",
+    localOnly: "No pudimos conectar con nuestro servidor, así que su progreso se guarda solo en este dispositivo. Use “Guardar progreso” más tarde para obtener un enlace.",
+    unsupportedText: "Parte del texto no se pudo imprimir en el PDF porque usa caracteres que el formulario no admite. Pida al asistente que lo escriba en inglés:",
+    tryAgain: "Intentar de nuevo",
     title: "Asistente de Permisos de Catering del Condado de Santa Clara",
     subtitle: "Completaremos su solicitud paso a paso. Hable o escriba en su idioma.",
     pricingTrial: "La tarifa de servicio será de $100, pero actualmente está en prueba gratuita.",
@@ -115,6 +169,25 @@ const UI_TRANSLATIONS = {
     intakeStartChat: "Iniciar Chat"
   },
   zh: {
+    saveBtn: "保存进度并获取链接",
+    saving: "正在保存…",
+    starting: "正在开始…",
+    autoSaveNote: "每条消息后，您的聊天都会自动保存在此设备上。",
+    savedTitle: "进度已保存",
+    savedBody: "在任何设备上打开此链接即可从上次中断的地方继续：",
+    savedEmailed: "我们也已将此链接发送至 {email}。",
+    emailNotSent: "我们无法发送邮件，请复制上面的链接并妥善保存。",
+    copyLink: "复制链接",
+    copied: "已复制！",
+    startOverTitle: "重新开始？",
+    startOverBody: "这将从此设备上删除您的聊天记录和答案。如果您保存了链接，该链接仍会打开您保存的副本。",
+    startOverConfirm: "是的，重新开始",
+    cancel: "取消",
+    resumeNotFound: "找不到该已保存的申请。请检查邮件中的链接，或在下方开始新的申请。",
+    resumedNotice: "欢迎回来！您保存的申请已恢复。",
+    localOnly: "无法连接到我们的服务器，因此您的进度仅保存在此设备上。稍后请使用“保存进度”获取链接。",
+    unsupportedText: "部分文字无法打印到 PDF 上，因为表格不支持这些字符。请让助手用英文重写：",
+    tryAgain: "重试",
     title: "圣克拉拉县餐饮许可证助手",
     subtitle: "我们将逐步填写您的申请。请使用您的语言说话或打字。",
     pricingTrial: "服务费为 100 美元，但目前处于免费试用期。",
@@ -149,6 +222,25 @@ const UI_TRANSLATIONS = {
     intakeStartChat: "开始聊天"
   },
   vi: {
+    saveBtn: "Lưu tiến độ và nhận liên kết",
+    saving: "Đang lưu…",
+    starting: "Đang bắt đầu…",
+    autoSaveNote: "Cuộc trò chuyện của bạn được tự động lưu trên thiết bị này sau mỗi tin nhắn.",
+    savedTitle: "Đã lưu tiến độ",
+    savedBody: "Mở liên kết này trên bất kỳ thiết bị nào để tiếp tục từ chỗ bạn đã dừng:",
+    savedEmailed: "Chúng tôi cũng đã gửi liên kết này tới {email}.",
+    emailNotSent: "Chúng tôi không gửi được email, hãy sao chép liên kết ở trên và lưu lại cẩn thận.",
+    copyLink: "Sao chép liên kết",
+    copied: "Đã sao chép!",
+    startOverTitle: "Bắt đầu lại?",
+    startOverBody: "Thao tác này sẽ xóa cuộc trò chuyện và câu trả lời của bạn khỏi thiết bị này. Nếu bạn đã lưu liên kết, liên kết đó vẫn mở bản đã lưu của bạn.",
+    startOverConfirm: "Có, bắt đầu lại",
+    cancel: "Hủy",
+    resumeNotFound: "Chúng tôi không tìm thấy đơn đã lưu đó. Hãy kiểm tra liên kết trong email, hoặc bắt đầu đơn mới bên dưới.",
+    resumedNotice: "Chào mừng bạn trở lại! Đơn đã lưu của bạn đã được khôi phục.",
+    localOnly: "Không thể kết nối với máy chủ, nên tiến độ của bạn chỉ được lưu trên thiết bị này. Hãy dùng “Lưu tiến độ” sau để nhận liên kết.",
+    unsupportedText: "Một số chữ không in được lên PDF vì biểu mẫu không hỗ trợ các ký tự đó. Hãy yêu cầu trợ lý viết lại bằng tiếng Anh:",
+    tryAgain: "Thử lại",
     title: "Trợ lý Giấy phép Dịch vụ Ăn uống Quận Santa Clara",
     subtitle: "Chúng tôi sẽ điền đơn đăng ký của bạn từng bước một. Nói hoặc nhập bằng ngôn ngữ của bạn.",
     pricingTrial: "Phí dịch vụ sẽ là $100 nhưng hiện đang được dùng thử miễn phí.",
@@ -183,108 +275,46 @@ const UI_TRANSLATIONS = {
     intakeStartChat: "Bắt đầu Trò chuyện"
   }
 };
+type Translations = (typeof UI_TRANSLATIONS)["en"];
 
-// ─── helpers ────────────────────────────────────────────────────────────────
-function extractPermitUpdatesFromMessages(
-  messages: Array<{ id: string; role: string; parts?: Array<{ type: string; input?: unknown }> }>
-): CateringPermitData {
-  let data = DEFAULT_PERMIT_DATA;
-  for (const msg of messages) {
-    if (msg.role !== "assistant" || !msg.parts) continue;
-    for (const part of msg.parts) {
-      const p = part as { type: string; input?: UpdatePermitData };
-      if (p.type === "tool-update_permit_data" && p.input) {
-        data = mergePermitData(data, p.input);
-      }
-    }
-  }
-  return data;
-}
-
-function messagesHaveToolUpdates(
-  messages: Array<{ role: string; parts?: Array<{ type: string }> }>
-) {
-  return messages.some(
-    (m) =>
-      m.role === "assistant" &&
-      m.parts?.some((p) => p.type === "tool-update_permit_data")
-  );
-}
-
-function loadSavedFormData(): CateringPermitData | null {
-  if (typeof window === "undefined") return null;
+// ─── local (this-device) persistence ────────────────────────────────────────
+// Everything is read in effects only, never during render (hydration safety).
+function readJson<T>(key: string): T | null {
   try {
-    const raw = localStorage.getItem(FORM_DATA_KEY);
-    return raw ? (JSON.parse(raw) as CateringPermitData) : null;
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : null;
   } catch {
     return null;
   }
 }
 
-function saveFormData(data: CateringPermitData) {
+function writeJson(key: string, value: unknown) {
   try {
-    if (JSON.stringify(data) !== JSON.stringify(DEFAULT_PERMIT_DATA)) {
-      localStorage.setItem(FORM_DATA_KEY, JSON.stringify(data));
-    }
+    localStorage.setItem(key, JSON.stringify(value));
   } catch {
-    // localStorage full or unavailable — silently ignore
+    // Storage full or unavailable (private mode) — the server copy still works.
   }
 }
 
-function clearFormData() {
+function clearLocalPermitState() {
   try {
-    localStorage.removeItem(FORM_DATA_KEY);
-    localStorage.removeItem(SESSION_DATA_KEY);
-    localStorage.removeItem(MESSAGES_DATA_KEY);
-  } catch {
-    // ignore
-  }
-}
-
-function loadSavedMessages(): any[] | null {
-  if (typeof window === "undefined") return null;
-  try {
-    const raw = localStorage.getItem(MESSAGES_DATA_KEY);
-    return raw ? JSON.parse(raw) : null;
-  } catch {
-    return null;
-  }
-}
-
-function saveMessages(messages: any[]) {
-  try {
-    if (messages.length > 0) {
-      localStorage.setItem(MESSAGES_DATA_KEY, JSON.stringify(messages));
+    for (const key of [LEGACY_FORM_DATA_KEY, SESSION_DATA_KEY, MESSAGES_DATA_KEY, LANGUAGE_KEY, DOWNLOAD_NOTIFIED_KEY]) {
+      localStorage.removeItem(key);
     }
   } catch {
     // ignore
   }
 }
 
-function loadSavedSessionData(): SessionData | null {
-  if (typeof window === "undefined") return null;
-  try {
-    const raw = localStorage.getItem(SESSION_DATA_KEY);
-    return raw ? (JSON.parse(raw) as SessionData) : null;
-  } catch {
-    return null;
-  }
-}
-
-function saveSessionData(data: SessionData) {
-  try {
-    localStorage.setItem(SESSION_DATA_KEY, JSON.stringify(data));
-  } catch {
-    // ignore
-  }
+function isValidSession(value: unknown): value is PermitSession {
+  const s = value as PermitSession | null;
+  return Boolean(s && typeof s.sessionId === "string" && s.sessionId && typeof s.businessName === "string");
 }
 
 // ── Simple inline markdown renderer (bold, italic, line breaks) ──────────────
 function renderMarkdown(text: string): React.ReactNode[] {
-  // Split into lines first, then process inline formatting
   return text.split("\n").flatMap((line, li, lines) => {
     const parts: React.ReactNode[] = [];
-    // Match **bold** and *italic* patterns
     const regex = /(\*\*(.+?)\*\*|\*(.+?)\*)/g;
     let lastIndex = 0;
     let match;
@@ -293,10 +323,8 @@ function renderMarkdown(text: string): React.ReactNode[] {
         parts.push(line.slice(lastIndex, match.index));
       }
       if (match[2]) {
-        // **bold**
         parts.push(<strong key={`${li}-b-${match.index}`}>{match[2]}</strong>);
       } else if (match[3]) {
-        // *italic*
         parts.push(<em key={`${li}-i-${match.index}`}>{match[3]}</em>);
       }
       lastIndex = match.index + match[0].length;
@@ -304,7 +332,6 @@ function renderMarkdown(text: string): React.ReactNode[] {
     if (lastIndex < line.length) {
       parts.push(line.slice(lastIndex));
     }
-    // Add line break between lines (not after the last one)
     if (li < lines.length - 1) {
       parts.push(<br key={`br-${li}`} />);
     }
@@ -312,7 +339,7 @@ function renderMarkdown(text: string): React.ReactNode[] {
   });
 }
 
-// ── Voice input language mapping ─────────────────────────────────────────────────
+// ── Voice input language mapping ─────────────────────────────────────────────
 const langMap: Record<PermitLanguageCode, string> = {
   en: "en-US",
   es: "es-US",
@@ -320,29 +347,51 @@ const langMap: Record<PermitLanguageCode, string> = {
   vi: "vi-VN",
 };
 
+type SaveState =
+  | { status: "idle" }
+  | { status: "saving" }
+  | { status: "saved"; url: string; emailed: boolean }
+  | { status: "error"; message: string };
+
 // ─── component ──────────────────────────────────────────────────────────────
-export function PermitWizard() {
-  const [language, setLanguage] = useState<PermitLanguageCode>("en");
+export function PermitWizard({
+  initialResume = null,
+  resumeNotFound = false,
+}: {
+  /** Saved application loaded on the server from a ?resume=<id> link. */
+  initialResume?: ResumablePermitSession | null;
+  resumeNotFound?: boolean;
+}) {
+  const [language, setLanguage] = useState<PermitLanguageCode>(initialResume?.language ?? "en");
   const [permitData, setPermitData] = useState<CateringPermitData>(DEFAULT_PERMIT_DATA);
   const [isListening, setIsListening] = useState(false);
   const [isDownloading, setIsDownloading] = useState(false);
   const [speechSupported, setSpeechSupported] = useState(false);
+  // True once saved state has been restored — nothing is written before that,
+  // so an empty first render can never overwrite a saved conversation.
+  const [restored, setRestored] = useState(false);
 
   // Session / Intake State
-  const [session, setSession] = useState<SessionData | null>(null);
-  const [intakeForm, setIntakeForm] = useState<Omit<SessionData, "sessionId">>({
+  const [session, setSession] = useState<PermitSession | null>(null);
+  const [intakeForm, setIntakeForm] = useState<Omit<PermitSession, "sessionId">>({
     businessName: "",
     ownerName: "",
     email: "",
     phone: "",
-    consent: false
+    consent: false,
   });
+  const [isStarting, setIsStarting] = useState(false);
 
   // Error / feedback states
   const [chatError, setChatError] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [unprintable, setUnprintable] = useState<string[]>([]);
   const [micError, setMicError] = useState<string | null>(null);
-  const [lastUserText, setLastUserText] = useState("");
+  const [notice, setNotice] = useState<"resumed" | "notFound" | "localOnly" | null>(
+    resumeNotFound ? "notFound" : null
+  );
+  const [saveState, setSaveState] = useState<SaveState>({ status: "idle" });
+  const [linkCopied, setLinkCopied] = useState(false);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const streamTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -356,110 +405,91 @@ export function PermitWizard() {
     () =>
       new DefaultChatTransport({
         api: "/api/catering-permit/chat",
-        body: () => ({ 
+        body: () => ({
           language: languageRef.current,
           sessionId: sessionRef.current?.sessionId,
-          sessionData: sessionRef.current
+          sessionData: sessionRef.current,
         }),
       }),
     []
   );
 
-  // Destructure error + stop in addition to the existing fields.
-  // "stop" aborts an in-flight stream; "error" surfaces API failures.
   const {
     messages,
     setMessages,
     sendMessage,
+    regenerate,
     status,
     error: chatApiError,
     stop,
-  } = useChat({ transport }) as {
-    messages: Array<{ id: string; role: string; parts?: Array<{ type: string; text?: string; input?: unknown }> }>;
-    setMessages: (messages: any[]) => void;
-    sendMessage: (msg: { text: string }) => void;
-    status: "idle" | "submitted" | "streaming" | "error";
-    error?: Error;
-    stop?: () => void;
-  };
+  } = useChat<PermitChatMessage>({ transport });
 
   const isLoading = status === "streaming" || status === "submitted";
+  const t: Translations = UI_TRANSLATIONS[language] || UI_TRANSLATIONS.en;
 
-  // Log chat status in production only so we can debug stalls without
-  // interfering with dev HMR behavior.
+  // ── Restore on first mount: resume link (server copy) or this device ──────
   useEffect(() => {
-    if (process.env.NODE_ENV !== "production") return;
-    // #region agent log
-    fetch("http://127.0.0.1:7533/ingest/483f0db5-e7b2-4169-b067-3108112155bc", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Debug-Session-Id": "034496",
-      },
-      body: JSON.stringify({
-        sessionId: "034496",
-        runId: "pre-fix-2",
-        hypothesisId: "D",
-        location: "components/catering-permit/permit-wizard.tsx:status",
-        message: "Permit wizard status update",
-        data: { status, messagesLength: messages.length },
-        timestamp: Date.now(),
-      }),
-    }).catch(() => { });
-    // #endregion
-  }, [status, messages.length]);
+    const localSession = readJson<PermitSession>(SESSION_DATA_KEY);
+    const localMessages = readJson<PermitChatMessage[]>(MESSAGES_DATA_KEY) ?? [];
+    const localLanguage = permitLanguageSchema.safeParse(readJson<string>(LANGUAGE_KEY));
 
-  // ── Derive permit data from AI tool calls ──────────────────────────────────
-  useEffect(() => {
-    const next = extractPermitUpdatesFromMessages(messages);
-    
-    // Inject session data if present and not overwritten by AI tools
-    if (sessionRef.current) {
-        if (!next.catering_dba && sessionRef.current.businessName) next.catering_dba = sessionRef.current.businessName;
-        if (!next.owner_name && sessionRef.current.ownerName) next.owner_name = sessionRef.current.ownerName;
-        if (!next.owner_email && sessionRef.current.email) next.owner_email = sessionRef.current.email;
-        if (!next.owner_phone && sessionRef.current.phone) next.owner_phone = sessionRef.current.phone;
-    }
-    setPermitData(next);
-  }, [messages]);
+    let chosenSession: PermitSession | null = isValidSession(localSession) ? localSession : null;
+    let chosenMessages: PermitChatMessage[] = Array.isArray(localMessages) ? localMessages : [];
+    let chosenLanguage: PermitLanguageCode | null = localLanguage.success ? localLanguage.data : null;
 
-  // ── Restore saved form data on first mount (no messages yet = fresh session) ──
-  // Runs after the messages effect above, so it wins when messages are empty.
-  // This avoids SSR hydration issues (we never read localStorage during SSR).
-  useEffect(() => {
-    const savedMessages = loadSavedMessages();
-    if (savedMessages && savedMessages.length > 0 && messages.length === 0) {
-      setMessages(savedMessages);
+    if (initialResume) {
+      // The device may hold a newer copy of the same application (e.g. the
+      // last answer was saved locally but the server save failed) — keep it.
+      const sameSession = chosenSession?.sessionId === initialResume.session.sessionId;
+      const localIsNewer = sameSession && chosenMessages.length > initialResume.messages.length;
+      if (!localIsNewer) {
+        chosenSession = initialResume.session;
+        chosenMessages = initialResume.messages;
+      }
+      chosenLanguage = initialResume.language;
+      setNotice("resumed");
+      // Drop ?resume= from the address bar; this device now holds the copy.
+      window.history.replaceState(null, "", window.location.pathname);
     }
 
-    const savedSession = loadSavedSessionData();
-    if (savedSession) {
-      setSession(savedSession);
-    }
-    
-    if (messagesHaveToolUpdates(messages) || (savedMessages && messagesHaveToolUpdates(savedMessages))) return; // AI data takes priority
-    const saved = loadSavedFormData();
-    if (saved) {
-        setPermitData(saved);
-        if (savedSession) {
-            if (!saved.catering_dba || saved.catering_dba === "") saved.catering_dba = savedSession.businessName;
-            if (!saved.owner_name || saved.owner_name === "") saved.owner_name = savedSession.ownerName;
-            if (!saved.owner_email || saved.owner_email === "") saved.owner_email = savedSession.email;
-            if (!saved.owner_phone || saved.owner_phone === "") saved.owner_phone = savedSession.phone;
-        }
-    }
+    if (chosenSession) setSession(chosenSession);
+    if (chosenLanguage) setLanguage(chosenLanguage);
+    const clean = sanitizePermitMessages(chosenMessages);
+    if (clean.length > 0) setMessages(clean);
+    setRestored(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []); // intentionally runs only once on mount
 
-  // ── Persist form data whenever it changes ─────────────────────────────────
+  // ── Derive permit data from AI tool calls (+ intake answers as fallback) ──
   useEffect(() => {
-    saveFormData(permitData);
-  }, [permitData]);
+    const next = { ...extractPermitUpdatesFromMessages(messages) };
+    if (session) {
+      if (!next.catering_dba) next.catering_dba = session.businessName;
+      if (!next.owner_name) next.owner_name = session.ownerName;
+      if (!next.owner_email) next.owner_email = session.email;
+      if (!next.owner_phone) next.owner_phone = session.phone;
+    }
+    setPermitData(next);
+  }, [messages, session]);
 
-  // ── Persist messages whenever they change ─────────────────────────────────
+  // ── Persist to this device (only between answers, never mid-stream) ──────
   useEffect(() => {
-    saveMessages(messages);
-  }, [messages]);
+    if (!restored || isLoading || messages.length === 0) return;
+    writeJson(MESSAGES_DATA_KEY, sanitizePermitMessages(messages));
+  }, [messages, isLoading, restored]);
+
+  useEffect(() => {
+    if (restored && session) writeJson(SESSION_DATA_KEY, session);
+  }, [session, restored]);
+
+  useEffect(() => {
+    if (restored) writeJson(LANGUAGE_KEY, language);
+  }, [language, restored]);
+
+  // A new message makes any previously shown save link out of date.
+  useEffect(() => {
+    if (isLoading) setSaveState((s) => (s.status === "saved" ? { status: "idle" } : s));
+  }, [isLoading]);
 
   // ── Auto-scroll chat to bottom ────────────────────────────────────────────
   useEffect(() => {
@@ -498,7 +528,7 @@ export function PermitWizard() {
   useEffect(() => {
     if (isLoading) {
       streamTimeoutRef.current = setTimeout(() => {
-        stop?.();
+        stop();
         setChatError(
           "The AI is taking too long to respond. Please try sending your message again."
         );
@@ -517,26 +547,26 @@ export function PermitWizard() {
   // ── Input states ───────────────────────────────────────────────────────────
   const [inputValue, setInputValue] = useState("");
 
-  const handleIntakeSubmit = (e: React.FormEvent) => {
+  const handleIntakeSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!intakeForm.businessName || !intakeForm.ownerName || !intakeForm.email || !intakeForm.phone || !intakeForm.consent) return;
-    
-    const newSession = {
-        sessionId: crypto.randomUUID(),
-        ...intakeForm
-    };
-    
-    setSession(newSession);
-    saveSessionData(newSession);
-    
-    // Inject the session details immediately into the permitData so they reflect in the PDF UI.
-    setPermitData(prev => ({
-        ...prev,
-        catering_dba: newSession.businessName,
-        owner_name: newSession.ownerName,
-        owner_email: newSession.email,
-        owner_phone: newSession.phone
-    }));
+    setIsStarting(true);
+
+    // Create the saved application on the server right away so a resume link
+    // works from the start. If that fails, carry on with this device only.
+    let sessionId: string = crypto.randomUUID();
+    let savedToCloud = false;
+    try {
+      const res = await startPermitSession({ ...intakeForm, consent: true }, language);
+      sessionId = res.sessionId;
+      savedToCloud = res.savedToCloud;
+    } catch {
+      savedToCloud = false;
+    }
+
+    setSession({ sessionId, ...intakeForm });
+    if (!savedToCloud) setNotice("localOnly");
+    setIsStarting(false);
   };
 
   const handleSubmit = useCallback(
@@ -544,7 +574,6 @@ export function PermitWizard() {
       e?.preventDefault();
       const text = inputValue.trim();
       if (!text || isLoading) return;
-      setLastUserText(text);
       setChatError(null);
       setInputValue("");
       sendMessage({ text });
@@ -552,15 +581,16 @@ export function PermitWizard() {
     [inputValue, isLoading, sendMessage]
   );
 
+  // Re-send the last question without adding a duplicate copy of it.
   const handleRetry = useCallback(() => {
-    if (!lastUserText || isLoading) return;
+    if (isLoading || messages.length === 0) return;
     setChatError(null);
-    sendMessage({ text: lastUserText });
-  }, [lastUserText, isLoading, sendMessage]);
+    regenerate().catch(() => {});
+  }, [isLoading, messages.length, regenerate]);
 
   const handleStartOver = useCallback(() => {
-    clearFormData();
-    window.location.reload();
+    clearLocalPermitState();
+    window.location.assign(window.location.pathname);
   }, []);
 
   // ── Voice input ───────────────────────────────────────────────────────────
@@ -635,8 +665,6 @@ export function PermitWizard() {
     }
   }, [language, isListening, speechSupported]);
 
-  const t = UI_TRANSLATIONS[language] || UI_TRANSLATIONS.en;
-
   // ── Derived: can the user download? What's missing? ───────────────────────
   const missingFields: string[] = [];
   if (!permitData.catering_dba) missingFields.push(t.missingDba);
@@ -646,8 +674,86 @@ export function PermitWizard() {
   if (permitData.menu_items.length === 0) missingFields.push(t.missingMenu);
 
   const canDownload = missingFields.length === 0;
-  const hasAnyData =
-    JSON.stringify(permitData) !== JSON.stringify(DEFAULT_PERMIT_DATA);
+  const totalFieldsCount = Object.keys(DEFAULT_PERMIT_DATA).length;
+
+  const handleSaveProgress = async () => {
+    if (!session) return;
+    setSaveState({ status: "saving" });
+    setLinkCopied(false);
+    try {
+      const res = await savePermitProgress({
+        session,
+        messages: sanitizePermitMessages(messages),
+        language,
+        missingFields,
+        totalFieldsCount,
+      });
+      if (res.ok) {
+        setSaveState({ status: "saved", url: res.resumeUrl, emailed: res.emailed });
+        if (notice === "localOnly") setNotice(null);
+      } else {
+        setSaveState({ status: "error", message: res.error });
+      }
+    } catch {
+      setSaveState({
+        status: "error",
+        message: "We couldn't reach our server. Your progress is still saved on this device — please try again in a minute.",
+      });
+    }
+  };
+
+  const handleCopyLink = async (url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+      setLinkCopied(true);
+      setTimeout(() => setLinkCopied(false), 2500);
+    } catch {
+      // Clipboard blocked — the link is selectable text, so they can copy it by hand.
+    }
+  };
+
+  const handleDownload = async () => {
+    if (!canDownload) return;
+    setDownloadError(null);
+    setUnprintable([]);
+    setIsDownloading(true);
+    try {
+      const { generatePermitPdf } = await import("@/lib/catering-permit-pdf");
+      const bytes = await generatePermitPdf(permitData, {
+        onUnsupportedText: (fields) => setUnprintable(fields),
+      });
+      const blob = new Blob([bytes.buffer as ArrayBuffer], {
+        type: "application/pdf",
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "catering-permit-application.pdf";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 10_000);
+
+      // Notify the team (and ask for feedback) once per application, not on
+      // every re-download.
+      if (session && readJson<string>(DOWNLOAD_NOTIFIED_KEY) !== session.sessionId) {
+        writeJson(DOWNLOAD_NOTIFIED_KEY, session.sessionId);
+        notifyPermitSession({ ...session, language }, permitData, missingFields, totalFieldsCount).catch(console.error);
+      }
+    } catch (err) {
+      setDownloadError(
+        err instanceof Error
+          ? `PDF error: ${err.message}`
+          : "Could not generate the PDF. Please try again."
+      );
+    } finally {
+      setIsDownloading(false);
+    }
+  };
+
+  const lastMessage = messages[messages.length - 1];
+  const canRetry = Boolean(lastMessage) && !isLoading;
+
+  const noticeText =
+    notice === "resumed" ? t.resumedNotice : notice === "notFound" ? t.resumeNotFound : notice === "localOnly" ? t.localOnly : null;
 
   // ─── render ───────────────────────────────────────────────────────────────
   return (
@@ -663,18 +769,37 @@ export function PermitWizard() {
               {t.subtitle} <span className="font-semibold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded ml-2">{t.pricingTrial}</span>
             </p>
           </div>
-          {(messages.length > 0 || hasAnyData) && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              onClick={handleStartOver}
-              className="text-slate-400 hover:text-red-500 flex items-center gap-1.5 shrink-0 mt-1"
-              title="Clear session and start over"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              {t.startOver}
-            </Button>
+          {(messages.length > 0 || session) && (
+            <AlertDialog>
+              <AlertDialogTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="text-slate-400 hover:text-red-500 flex items-center gap-1.5 shrink-0 mt-1"
+                  data-testid="permit-start-over"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  {t.startOver}
+                </Button>
+              </AlertDialogTrigger>
+              <AlertDialogContent>
+                <AlertDialogHeader>
+                  <AlertDialogTitle>{t.startOverTitle}</AlertDialogTitle>
+                  <AlertDialogDescription>{t.startOverBody}</AlertDialogDescription>
+                </AlertDialogHeader>
+                <AlertDialogFooter>
+                  <AlertDialogCancel>{t.cancel}</AlertDialogCancel>
+                  <AlertDialogAction
+                    onClick={handleStartOver}
+                    className="bg-red-600 hover:bg-red-700"
+                    data-testid="permit-start-over-confirm"
+                  >
+                    {t.startOverConfirm}
+                  </AlertDialogAction>
+                </AlertDialogFooter>
+              </AlertDialogContent>
+            </AlertDialog>
           )}
         </div>
 
@@ -695,43 +820,69 @@ export function PermitWizard() {
             ))}
           </div>
         </div>
+
+        {noticeText && (
+          <div
+            className={cn(
+              "mt-4 flex items-start gap-2 rounded-xl border px-3 py-2 text-sm",
+              notice === "resumed"
+                ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                : "border-amber-200 bg-amber-50 text-amber-800"
+            )}
+            data-testid="permit-notice"
+          >
+            <Info className="h-4 w-4 shrink-0 mt-0.5" />
+            <span className="flex-1">{noticeText}</span>
+            <button
+              type="button"
+              onClick={() => setNotice(null)}
+              className="text-xs underline opacity-70 hover:opacity-100"
+            >
+              ✕
+            </button>
+          </div>
+        )}
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
         {/* Main interactive area (Form or Chat) */}
         <div className="lg:col-span-2 space-y-3">
-          
-          {!session ? (
+
+          {!restored ? (
+            <div className="rounded-2xl border bg-white p-8 flex justify-center">
+              <Loader2 className="h-5 w-5 animate-spin text-slate-400" />
+            </div>
+          ) : !session ? (
             // Intake Form
             <div className="rounded-2xl border bg-white p-8">
               <div className="max-w-md mx-auto">
                 <h2 className="text-xl font-bold text-slate-900 mb-2">{t.intakeTitle}</h2>
                 <p className="text-slate-500 text-sm mb-6">{t.intakeSubtitle}</p>
-                
+
                 <form onSubmit={handleIntakeSubmit} className="space-y-4">
                   <div className="space-y-2">
                     <Label htmlFor="businessName">{t.intakeBusinessName} <span className="text-red-500">*</span></Label>
-                    <Input 
+                    <Input
                       id="businessName"
                       required
                       value={intakeForm.businessName}
                       onChange={(e) => setIntakeForm(prev => ({...prev, businessName: e.target.value}))}
                     />
                   </div>
-                  
+
                   <div className="space-y-2">
                     <Label htmlFor="ownerName">{t.intakeOwnerName} <span className="text-red-500">*</span></Label>
-                    <Input 
+                    <Input
                       id="ownerName"
                       required
                       value={intakeForm.ownerName}
                       onChange={(e) => setIntakeForm(prev => ({...prev, ownerName: e.target.value}))}
                     />
                   </div>
-                  
+
                   <div className="space-y-2">
                     <Label htmlFor="email">{t.intakeEmail} <span className="text-red-500">*</span></Label>
-                    <Input 
+                    <Input
                       id="email"
                       type="email"
                       required
@@ -739,10 +890,10 @@ export function PermitWizard() {
                       onChange={(e) => setIntakeForm(prev => ({...prev, email: e.target.value}))}
                     />
                   </div>
-                  
+
                   <div className="space-y-2">
                     <Label htmlFor="phone">{t.intakePhone} <span className="text-red-500">*</span></Label>
-                    <Input 
+                    <Input
                       id="phone"
                       type="tel"
                       required
@@ -750,29 +901,37 @@ export function PermitWizard() {
                       onChange={(e) => setIntakeForm(prev => ({...prev, phone: e.target.value}))}
                     />
                   </div>
-                  
+
                   <div className="flex items-start space-x-3 pt-4 pb-2">
-                    <Checkbox 
-                      id="consent" 
+                    <Checkbox
+                      id="consent"
                       checked={intakeForm.consent}
-                      onCheckedChange={(checked) => setIntakeForm(prev => ({...prev, consent: checked as boolean}))}
+                      onCheckedChange={(checked) => setIntakeForm(prev => ({...prev, consent: checked === true}))}
                     />
                     <div className="grid gap-1.5 leading-none">
-                      <label 
-                        htmlFor="consent" 
+                      <label
+                        htmlFor="consent"
                         className="text-sm text-slate-500 font-medium leading-tight cursor-pointer"
                       >
                         {t.intakeConsent} <span className="text-red-500">*</span>
                       </label>
                     </div>
                   </div>
-                  
-                  <Button 
-                    type="submit" 
+
+                  <Button
+                    type="submit"
                     className="w-full"
-                    disabled={!intakeForm.businessName || !intakeForm.ownerName || !intakeForm.email || !intakeForm.phone || !intakeForm.consent}
+                    data-testid="permit-intake-submit"
+                    disabled={isStarting || !intakeForm.businessName || !intakeForm.ownerName || !intakeForm.email || !intakeForm.phone || !intakeForm.consent}
                   >
-                    {t.intakeStartChat}
+                    {isStarting ? (
+                      <>
+                        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                        {t.starting}
+                      </>
+                    ) : (
+                      t.intakeStartChat
+                    )}
                   </Button>
                 </form>
               </div>
@@ -780,7 +939,7 @@ export function PermitWizard() {
           ) : (
             // Active Chat Interface
             <div className="rounded-2xl border bg-white min-h-[320px] max-h-[480px] flex flex-col overflow-hidden">
-                <div className="flex-1 overflow-y-auto p-4 space-y-4">
+                <div className="flex-1 overflow-y-auto p-4 space-y-4" data-testid="permit-chat-log">
 
                   {/* Welcome message — shown only before first exchange */}
                   {messages.length === 0 && (
@@ -804,36 +963,36 @@ export function PermitWizard() {
                   )}
 
                   {/* Chat messages */}
-                  {messages.map((m) => (
-                    <div
-                      key={m.id}
-                      className={cn(
-                        "flex",
-                        m.role === "user" ? "justify-end" : "justify-start"
-                      )}
-                    >
+                  {messages.map((m) => {
+                    const textParts = m.parts.filter(
+                      (p): p is { type: "text"; text: string } => p.type === "text" && Boolean((p as { text?: string }).text)
+                    );
+                    if (textParts.length === 0) return null;
+                    return (
                       <div
+                        key={m.id}
                         className={cn(
-                          "max-w-[85%] rounded-2xl px-4 py-2 text-sm",
-                          m.role === "user"
-                            ? "bg-emerald-600 text-white"
-                            : "bg-slate-100 text-slate-900"
+                          "flex",
+                          m.role === "user" ? "justify-end" : "justify-start"
                         )}
                       >
-                        {m.parts?.map((part, i) => {
-                          const p = part as { type: string; text?: string };
-                          if (p.type === "text" && p.text) {
-                            return (
-                              <p key={i} className="whitespace-pre-wrap">
-                                {renderMarkdown(p.text)}
-                              </p>
-                            );
-                          }
-                          return null;
-                        })}
+                        <div
+                          className={cn(
+                            "max-w-[85%] rounded-2xl px-4 py-2 text-sm",
+                            m.role === "user"
+                              ? "bg-emerald-600 text-white"
+                              : "bg-slate-100 text-slate-900"
+                          )}
+                        >
+                          {textParts.map((p, i) => (
+                            <p key={i} className="whitespace-pre-wrap">
+                              {renderMarkdown(p.text)}
+                            </p>
+                          ))}
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
 
                   {/* Loading indicator */}
                   {isLoading && (
@@ -852,7 +1011,7 @@ export function PermitWizard() {
                           <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
                           <span>{chatError}</span>
                         </div>
-                        {lastUserText && (
+                        {canRetry && (
                           <Button
                             type="button"
                             size="sm"
@@ -861,7 +1020,7 @@ export function PermitWizard() {
                             className="border-red-300 text-red-700 hover:bg-red-100 h-7 flex items-center gap-1.5"
                           >
                             <RefreshCw className="h-3 w-3" />
-                            Try again
+                            {t.tryAgain}
                           </Button>
                         )}
                       </div>
@@ -919,6 +1078,7 @@ export function PermitWizard() {
                   disabled={isLoading || !inputValue.trim()}
                   data-testid="permit-chat-send"
                   className="mb-[2px]"
+                  aria-label="Send"
                 >
                   <Send className="h-4 w-4" />
                 </Button>
@@ -953,7 +1113,7 @@ export function PermitWizard() {
               </div>
               <div>
                 <dt className="text-slate-500">{t.fieldMenu}</dt>
-                <dd className="font-medium text-slate-900">
+                <dd className="font-medium text-slate-900" data-testid="permit-summary-menu">
                   {permitData.menu_items.length > 0
                     ? permitData.menu_items.map((i) => i.food).join(", ")
                     : "—"}
@@ -973,39 +1133,7 @@ export function PermitWizard() {
             disabled={!canDownload || isDownloading}
             className="w-full bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60"
             data-testid="permit-download-pdf"
-            onClick={async () => {
-              if (!canDownload) return;
-              setDownloadError(null);
-              setIsDownloading(true);
-              try {
-                const { generatePermitPdf } = await import(
-                  "@/lib/catering-permit-pdf"
-                );
-                const bytes = await generatePermitPdf(permitData);
-                const blob = new Blob([bytes.buffer as ArrayBuffer], {
-                  type: "application/pdf",
-                });
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement("a");
-                a.href = url;
-                a.download = "catering-permit-application.pdf";
-                a.click();
-                URL.revokeObjectURL(url);
-                
-                // Trigger background notification silently
-                if (session) {
-                  notifyPermitSession(session, permitData, missingFields, Object.keys(DEFAULT_PERMIT_DATA).length).catch(console.error);
-                }
-              } catch (err) {
-                setDownloadError(
-                  err instanceof Error
-                    ? `PDF error: ${err.message}`
-                    : "Could not generate the PDF. Please try again."
-                );
-              } finally {
-                setIsDownloading(false);
-              }
-            }}
+            onClick={handleDownload}
           >
             {isDownloading ? (
               <Loader2 className="mr-2 h-4 w-4 animate-spin" />
@@ -1015,21 +1143,67 @@ export function PermitWizard() {
             {t.downloadBtn}
           </Button>
 
-          {/* Save Progress Button */}
+          {/* Save progress → resume link (works on any device) */}
           {session && (
-            <Button
-              variant="outline"
-              className="w-full text-slate-600 border-slate-300 hover:bg-slate-100"
-              disabled={isDownloading}
-              onClick={() => {
-                // Manually trigger the notification without generating the PDF
-                notifyPermitSession(session, permitData, missingFields, Object.keys(DEFAULT_PERMIT_DATA).length)
-                  .then(() => alert("Your progress has been saved and our team has been notified. Thank you!"))
-                  .catch(console.error);
-              }}
-            >
-              Finish Session / Save Progress
-            </Button>
+            <div className="space-y-2">
+              <Button
+                variant="outline"
+                className="w-full text-slate-700 border-slate-300 hover:bg-slate-100"
+                disabled={isDownloading || isLoading || saveState.status === "saving"}
+                onClick={handleSaveProgress}
+                data-testid="permit-save-progress"
+              >
+                {saveState.status === "saving" ? (
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                ) : (
+                  <Save className="mr-2 h-4 w-4" />
+                )}
+                {saveState.status === "saving" ? t.saving : t.saveBtn}
+              </Button>
+              <p className="text-xs text-slate-500">{t.autoSaveNote}</p>
+
+              {saveState.status === "saved" && (
+                <div
+                  className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-900 space-y-2"
+                  data-testid="permit-save-result"
+                >
+                  <p className="font-semibold flex items-center gap-1.5">
+                    <Check className="h-4 w-4" />
+                    {t.savedTitle}
+                  </p>
+                  <p className="text-xs">{t.savedBody}</p>
+                  <div className="flex items-center gap-2">
+                    <input
+                      readOnly
+                      value={saveState.url}
+                      onFocus={(e) => e.currentTarget.select()}
+                      className="min-w-0 flex-1 rounded-md border border-emerald-200 bg-white px-2 py-1 text-xs text-slate-700"
+                      data-testid="permit-resume-url"
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-7 shrink-0 border-emerald-300"
+                      onClick={() => handleCopyLink(saveState.url)}
+                    >
+                      {linkCopied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                      <span className="ml-1">{linkCopied ? t.copied : t.copyLink}</span>
+                    </Button>
+                  </div>
+                  <p className="text-xs">
+                    {saveState.emailed ? t.savedEmailed.replace("{email}", session.email) : t.emailNotSent}
+                  </p>
+                </div>
+              )}
+
+              {saveState.status === "error" && (
+                <div className="flex items-start gap-2 text-sm text-red-700 bg-red-50 border border-red-200 rounded-xl px-3 py-2">
+                  <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                  <span>{saveState.message}</span>
+                </div>
+              )}
+            </div>
           )}
 
           {/* Missing fields hint — shown when button is disabled */}
@@ -1052,6 +1226,18 @@ export function PermitWizard() {
             </div>
           )}
 
+          {/* Text the PDF font could not print (e.g. Chinese characters) */}
+          {unprintable.length > 0 && (
+            <div className="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2 space-y-1" data-testid="permit-unprintable">
+              <p>{t.unsupportedText}</p>
+              <ul className="list-disc list-inside text-xs">
+                {unprintable.map((f) => (
+                  <li key={f}>{f}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
           <p className="text-xs text-slate-500">
             {t.footerNote} <br/><span className="font-semibold text-emerald-600">{t.pricingTrial}</span>
           </p>
@@ -1060,4 +1246,3 @@ export function PermitWizard() {
     </div>
   );
 }
-
