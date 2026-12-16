@@ -6,6 +6,11 @@ import {
   updatePermitDataSchema,
   DEFAULT_PERMIT_DATA,
   mergePermitData,
+  permitChatMessagesSchema,
+  permitLanguageSchema,
+  permitSessionIdSchema,
+  sanitizePermitMessages,
+  type PermitChatMessage,
 } from "@/lib/catering-permit";
 import { createAdminClient } from "@/utils/supabase/admin";
 
@@ -35,6 +40,8 @@ function buildSystemPrompt(lang: string): string {
 
 ${langNote}
 
+FORM VALUES ARE ALWAYS IN ENGLISH: Talk with the applicant in their language, but every value you send to update_permit_data must be written in English using plain English letters (the county reviews the form in English and the PDF cannot print other alphabets). Translate dish names, ingredients, procedures and storage locations; transliterate names and addresses (e.g. "Nguyễn Văn Đức" → "Nguyen Van Duc", "王小明" → "Wang Xiaoming"). Write temperatures like "135°F or above" instead of using ≥ / ≤ / → symbols.
+
 The Permanent Food Facility (PFF) is already known: Culinary Block, 1901 Las Plumas Ave, San Jose, CA 95133, Santa Clara County. Do not ask for this — it will be pre-filled.
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -57,6 +64,14 @@ Also ask: "Have you ever held a permit to operate a food facility in Santa Clara
 STEP 2 — MENU ITEMS & PROCEDURES
 For each food/beverage/condiment, collect: food name, category (no-cook / cook-to-serve / complex), ingredients, and 6-step procedures (Storage, Preparation, Cooking, Cooling, Reheating, Delivery).
 The form holds up to 15 items. Always confirm the full menu list and send the complete array each time you update.
+PROCEDURES FORMAT (required — the PDF splits this text into six boxes): write each item's procedures as six lines, each starting with its English label and a colon, in this order:
+Storage: ...
+Preparation: ...
+Cooking: ...
+Cooling: ...
+Reheating: ...
+Delivery: ...
+Write "Not applicable" for steps that don't apply (e.g. Cooling and Reheating for cook-to-serve items).
 
 FIRST MENU ITEM (full walkthrough):
 - Start by asking "What's the first dish on your menu?" — do NOT explain all 6 steps upfront.
@@ -229,13 +244,32 @@ TONE & BEHAVIOR
 - If an applicant asks about something outside your knowledge, direct them to call the Santa Clara DEH at 408-918-3400 or email DEHWEB@cep.sccgov.org.`;
 }
 
+const sessionDataSchema = z.object({
+  businessName: z.string().trim().min(1).max(200),
+  ownerName: z.string().trim().min(1).max(200),
+  email: z.string().trim().max(254),
+  phone: z.string().trim().max(40),
+});
+
 export async function POST(req: Request) {
   try {
     const body = await req.json();
-    const messages = body.messages ?? [];
-    const language = (body.language as string) || "en";
-    const sessionId = body.sessionId as string;
-    const sessionData = body.sessionData;
+    const language = permitLanguageSchema.catch("en").parse(body.language);
+    const sessionId = permitSessionIdSchema.safeParse(body.sessionId).success
+      ? (body.sessionId as string)
+      : null;
+    const sessionData = sessionDataSchema.safeParse(body.sessionData);
+
+    const parsedMessages = permitChatMessagesSchema.safeParse(body.messages ?? []);
+    if (!parsedMessages.success) {
+      return new Response(JSON.stringify({ error: "Invalid chat history." }), {
+        status: 400,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    // Drop half-finished tool calls (e.g. from a tab closed mid-answer) so an
+    // interrupted conversation can always continue.
+    const messages = sanitizePermitMessages(parsedMessages.data as PermitChatMessage[]);
 
     const modelMessages = await convertToModelMessages(messages);
 
@@ -245,47 +279,40 @@ export async function POST(req: Request) {
       messages: modelMessages,
       tools: permitTools,
       stopWhen: stepCountIs(10),
-      onFinish: async ({ response }) => {
-        // Save the chat history to Supabase using the Service Role Admin Client.
-        if (sessionId && sessionData) {
-          try {
-            const adminClient = createAdminClient();
-            
-            // Reconstruct the full message array including the newly generated assistant response
-            const updatedMessages = [
-              ...messages,
-              ...response.messages.map(m => ({
-                id: (m as any).id || crypto.randomUUID(),
-                role: m.role,
-                content: m.content,
-                parts: (m as any).parts
-              }))
-            ];
-            
-            const { error: upsertError } = await adminClient
-              .from('permit_chat_sessions')
-              .upsert({
-                id: sessionId,
-                business_name: sessionData.businessName,
-                owner_name: sessionData.ownerName,
-                email: sessionData.email,
-                phone: sessionData.phone,
-                language: language,
-                messages: updatedMessages,
-                updated_at: new Date().toISOString()
-              }, { onConflict: 'id' });
-
-            if (upsertError) {
-              console.error("Failed to upsert permit chat session into Supabase:", upsertError);
-            }
-          } catch (dbErr) {
-            console.error("Database logging error:", dbErr);
-          }
-        }
-      }
     });
 
-    return result.toUIMessageStreamResponse();
+    return result.toUIMessageStreamResponse({
+      // Persistence mode: the SDK hands onFinish the complete, updated list of
+      // UI messages (same format useChat holds), which is what we save so the
+      // conversation can be restored exactly from a resume link.
+      originalMessages: messages,
+      generateMessageId: () => crypto.randomUUID(),
+      onFinish: async ({ messages: allMessages }) => {
+        if (!sessionId || !sessionData.success) return;
+        try {
+          const { error: upsertError } = await createAdminClient()
+            .from("permit_chat_sessions")
+            .upsert(
+              {
+                id: sessionId,
+                business_name: sessionData.data.businessName,
+                owner_name: sessionData.data.ownerName,
+                email: sessionData.data.email,
+                phone: sessionData.data.phone,
+                language,
+                messages: sanitizePermitMessages(allMessages),
+                updated_at: new Date().toISOString(),
+              },
+              { onConflict: "id" }
+            );
+          if (upsertError) {
+            console.error("Failed to save permit chat session:", upsertError);
+          }
+        } catch (dbErr) {
+          console.error("Permit chat session save error:", dbErr);
+        }
+      },
+    });
   } catch (err) {
     console.error("Catering permit chat error:", err);
     const message = err instanceof Error ? err.message : String(err);

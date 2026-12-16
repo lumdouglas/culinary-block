@@ -1,4 +1,5 @@
 import * as z from "zod";
+import type { UIMessage } from "ai";
 
 // --- Supported languages for the permit wizard ---
 export const PERMIT_LANGUAGES = [
@@ -9,6 +10,43 @@ export const PERMIT_LANGUAGES = [
 ] as const;
 
 export type PermitLanguageCode = (typeof PERMIT_LANGUAGES)[number]["code"];
+
+export const permitLanguageSchema = z.enum(["en", "es", "zh", "vi"]);
+
+// --- Intake form (collected before the chat starts) ---
+export const permitIntakeSchema = z.object({
+  businessName: z.string().trim().min(1).max(200),
+  ownerName: z.string().trim().min(1).max(200),
+  email: z.string().trim().email().max(254),
+  phone: z.string().trim().min(7).max(40),
+  consent: z.literal(true),
+});
+
+export type PermitIntakeFormValues = z.infer<typeof permitIntakeSchema>;
+
+/** A permit chat session: intake answers + the id used to save/resume it. */
+export type PermitSession = Omit<PermitIntakeFormValues, "consent"> & {
+  sessionId: string;
+  consent: boolean;
+};
+
+export const permitSessionIdSchema = z.string().uuid();
+
+/** Chat messages exactly as the AI SDK's useChat() holds them. */
+export type PermitChatMessage = UIMessage;
+
+/** Loose shape check for messages coming back from the browser or the DB. */
+export const permitChatMessagesSchema = z
+  .array(
+    z
+      .object({
+        id: z.string().max(200),
+        role: z.enum(["user", "assistant", "system"]),
+        parts: z.array(z.object({ type: z.string() }).passthrough()),
+      })
+      .passthrough()
+  )
+  .max(1000);
 
 // --- Menu item: food name + procedures at host facility ---
 export const menuItemSchema = z.object({
@@ -242,4 +280,53 @@ export function mergePermitData(
     ...(update.storage_dry_ingredients !== undefined && { storage_dry_ingredients: update.storage_dry_ingredients }),
     ...(update.storage_dairy_meat_veg !== undefined && { storage_dairy_meat_veg: update.storage_dairy_meat_veg }),
   };
+}
+
+// ─── Chat history helpers (shared by the browser and the server) ─────────────
+
+type ToolLikePart = { type: string; state?: string; input?: unknown };
+
+function isToolPart(part: { type: string }): boolean {
+  return part.type.startsWith("tool-") || part.type === "dynamic-tool";
+}
+
+/**
+ * Make a saved conversation safe to resume.
+ *
+ * If the page is closed (or the stream is stopped) mid-answer, the last
+ * assistant message can hold a tool call with no result. Sending that back to
+ * the model fails on every later message, which leaves the chat permanently
+ * stuck. Drop unfinished tool calls and any message left empty.
+ */
+export function sanitizePermitMessages<T extends PermitChatMessage>(messages: T[]): T[] {
+  const out: T[] = [];
+  for (const msg of messages ?? []) {
+    if (!msg || !Array.isArray(msg.parts)) continue;
+    const parts = msg.parts.filter((p) => {
+      const part = p as ToolLikePart;
+      if (!isToolPart(part)) return true;
+      return part.state === "output-available" || part.state === "output-error";
+    });
+    const hasContent = parts.some((p) => p.type !== "step-start");
+    if (!hasContent) continue;
+    out.push({ ...msg, parts } as T);
+  }
+  return out;
+}
+
+/** Rebuild the application data from every update_permit_data tool call. */
+export function extractPermitUpdatesFromMessages(
+  messages: Array<{ role: string; parts?: Array<{ type: string }> }>
+): CateringPermitData {
+  let data = DEFAULT_PERMIT_DATA;
+  for (const msg of messages) {
+    if (msg.role !== "assistant" || !msg.parts) continue;
+    for (const part of msg.parts) {
+      const p = part as ToolLikePart;
+      if (p.type !== "tool-update_permit_data" || !p.input) continue;
+      const parsed = updatePermitDataSchema.safeParse(p.input);
+      if (parsed.success) data = mergePermitData(data, parsed.data);
+    }
+  }
+  return data;
 }
